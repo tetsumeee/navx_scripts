@@ -373,35 +373,91 @@ def ai_vision_check(frame_bgr):
 
 
 def run_inspection(esp, cap):
-    """Single LED-off/on capture, glint detection, score + fusion. (No servo: the
-    tilt sweep was removed, so this is one fixed-position capture rather than a sweep.)"""
+    """
+    Three-angle servo sweep: for each angle, capture LED-off + LED-on,
+    detect glints, run AI on the best frame, fuse all three into one verdict.
+    """
+    SWEEP_ANGLES = [60, 90, 120]   # down, center, up — adjust to your servo's range
+    SERVO_CENTER = 90              # angle to park the servo at when done
+
     with STATE_LOCK:
         STATE.status = "scanning"
         STATE.scan_started = time.time()
 
     try:
-        with CAMERA_LOCK:
-            off, on = capture_pair(esp, cap)
-        glints = find_glints(off, on) if (off is not None and on is not None) else []
-        strong = [g for g in glints if g["bright"] >= CFG.DIFF_THRESH + CFG.STRONG_BONUS]
+        all_captures = []
+        total_glints = 0
+        total_strong = 0
+        best_on_frame = None
+        best_strong_count = -1
 
-        # AI vision pass on the LED-on frame (returns a camera bounding box, if any)
-        ai = ai_vision_check(on)
+        for angle in SWEEP_ANGLES:
+            # move servo to this angle and let it settle
+            esp.cmd(f"SERVO {angle}")
+            time.sleep(CFG.SERVO_SETTLE)
+
+            # capture LED-off / LED-on pair at this angle
+            with CAMERA_LOCK:
+                off, on = capture_pair(esp, cap)
+
+            if off is None or on is None:
+                all_captures.append({
+                    "angle": angle,
+                    "glints": 0,
+                    "strong": 0,
+                    "max_bright": 0,
+                    "img": "",
+                })
+                continue
+
+            glints = find_glints(off, on)
+            strong = [g for g in glints if g["bright"] >= CFG.DIFF_THRESH + CFG.STRONG_BONUS]
+
+            # save annotated capture for this angle (AI box added later to the best frame)
+            fname = f"capture_{angle}.jpg"
+            try:
+                img_out = on.copy()
+                h, w = img_out.shape[:2]
+                for g in glints:
+                    s = g["bright"] >= CFG.DIFF_THRESH + CFG.STRONG_BONUS
+                    color = (0, 0, 255) if s else (0, 200, 255)
+                    cv2.circle(img_out, (g["x"], g["y"]), 12, color, 2)
+                cv2.imwrite(os.path.join(CFG.CAPTURE_DIR, fname), img_out,
+                            [int(cv2.IMWRITE_JPEG_QUALITY), 70])
+            except Exception as ex:
+                print(f"[inspect] save error angle {angle}:", ex)
+                fname = ""
+
+            all_captures.append({
+                "angle": angle,
+                "glints": len(glints),
+                "strong": len(strong),
+                "max_bright": max((g["bright"] for g in glints), default=0),
+                "img": fname,
+            })
+            total_glints += len(glints)
+            total_strong += len(strong)
+
+            # keep the frame with the most strong glints for the AI check
+            if len(strong) > best_strong_count:
+                best_strong_count = len(strong)
+                best_on_frame = on
+
+        # park servo back to center when sweep is done
+        esp.cmd(f"SERVO {SERVO_CENTER}")
+
+        # AI vision check on the best frame from the sweep
+        ai = ai_vision_check(best_on_frame)
         ai_score = ai["confidence"] if ai["present"] else 0.0
-        ai_label = f"AI camera {ai['confidence']:.2f}" if ai["present"] else ""
 
-        img = annotate_and_save(on, glints,
-                                ai["box"] if ai["present"] else None,
-                                ai_label) if on is not None else ""
-        captures = [{
-            "glints": len(glints),
-            "strong": len(strong),
-            "max_bright": max((g["bright"] for g in glints), default=0),
-            "img": img,
-        }]
+        # persistence score: strong glints that appeared across multiple angles
+        # (the key discriminator — real lenses persist; reflections don't)
+        angles_with_strong = sum(1 for c in all_captures if c["strong"] > 0)
+        persistence_score = angles_with_strong / len(SWEEP_ANGLES)   # 0.0 – 1.0
 
-        # single-frame optical score: scales with strong (lens-like) glint count
-        optical_score = min(1.0, len(strong) / 5.0)
+        # optical score combines raw glint count + persistence
+        raw_optical = min(1.0, total_strong / (5.0 * len(SWEEP_ANGLES)))
+        optical_score = 0.5 * raw_optical + 0.5 * persistence_score
 
         with STATE_LOCK:
             thermal, rf = STATE.thermal, STATE.rf
@@ -419,23 +475,25 @@ def run_inspection(esp, cap):
             "verdict": verdict,
             "confidence": round(confidence, 2),
             "optical_score": round(optical_score, 2),
-            "strong_glints": len(strong),
-            "glints": len(glints),
+            "persistence_score": round(persistence_score, 2),
+            "angles_with_strong": angles_with_strong,
+            "strong_glints": total_strong,
+            "glints": total_glints,
             "ai_present": ai["present"],
             "ai_confidence": round(ai["confidence"], 2),
             "ai_note": ai["note"],
             "thermal_hot": bool(thermal_hot),
             "rf_present": bool(rf_present),
-            "captures": captures,
+            "captures": all_captures,   # one entry per angle — dashboard shows all 3
         }
         with STATE_LOCK:
             STATE.last_inspection = result
             STATE.updated = time.time()
-        print("[inspect]", verdict, "confidence", result["confidence"])
+        print(f"[inspect] {verdict} confidence={result['confidence']} "
+              f"persistence={result['persistence_score']} strong={total_strong}")
         return result
+
     finally:
-        # Always release the "scanning" state, even on exception or early exit,
-        # so driving and future scans can never be permanently blocked.
         with STATE_LOCK:
             STATE.status = "idle"
             STATE.scan_started = 0.0
