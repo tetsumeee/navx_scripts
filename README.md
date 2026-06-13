@@ -79,3 +79,9 @@ Notes:
 - If the live feed shows SIGNAL LOST, verify the `IMG` source URL (MJPEG) or ignore it in demo mode.
 - On Windows, ROS2 nodes will not run unless you have a compatible ROS2 setup. Use Demo Mode instead.
 - If you use a firewall, allow inbound connections to port 8765 for local testing.
+
+## Setup
+```bash
+python3 -m venv warden/env
+warden/env/bin/pip install -r warden/requirements.txt
+```

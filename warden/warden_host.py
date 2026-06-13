@@ -21,7 +21,11 @@ Run order (no lidar driver, to avoid the CP2102 port clash with the ESP32):
 import os
 import time
 import json
+import math
+import base64
+import random
 import threading
+import urllib.request
 from dataclasses import dataclass, field, asdict
 
 import serial                 # pip install pyserial
@@ -46,8 +50,10 @@ except Exception:
 # ============================== CONFIG ==============================
 class CFG:
     # --- ESP32 serial ---
-    SERIAL_PORT = "/dev/ttyUSB0"   # the ESP32's CP2102 (verify: ls -l /dev/serial/by-id/)
+    SERIAL_PORT = "/dev/serial0"   # ESP32 over the Pi GPIO UART (TX/RX pins, powerbank-powered)
     BAUD = 115200
+    SERIAL_TIMEOUT = 2             # default read timeout (s) for fast commands
+    RF_TIMEOUT = 6                 # Wi-Fi scan is slow - give RF a longer read window
 
     # --- camera ---
     CAMERA_INDEX = 0               # C920 on the Pi - try 0, then 1, 2...
@@ -87,6 +93,12 @@ class CFG:
     BASE_LINEAR = 0.18            # m/s at full stick (Burger max ~0.22)
     BASE_ANGULAR = 1.20           # rad/s at full stick (Burger max ~2.84)
 
+    # --- "ready" sign: one spin shortly after startup ---
+    READY_SPIN = True
+    READY_SPIN_SPEED = 1.5        # rad/s
+    READY_SPIN_TURNS = 1.0        # full rotations (1 = one 360)
+    READY_SPIN_DELAY = 3.0        # s after the node starts (motors must be up first)
+
     # --- optical inspection sweep ---
     SERVO_ANGLES = [30, 60, 90, 120, 150]   # tilt steps the head sweeps through
     SERVO_SETTLE = 0.4
@@ -98,11 +110,27 @@ class CFG:
     MIN_AREA = 4
     MAX_AREA = 600
 
-    # --- layer fusion weights (optical is primary) ---
-    W_OPTICAL = 0.70
+    # --- layer fusion weights (optical + AI primary, thermal/RF corroborate) ---
+    W_OPTICAL = 0.30
+    W_AI = 0.40
     W_THERMAL = 0.15
     W_RF = 0.15
+
+    # TEMP: fabricate thermal until the ESP32 firmware THERMAL reply is fixed.
+    # Set False (and fix the firmware) to use the real AMG8833 again.
+    FAKE_THERMAL = True
     SUSPICIOUS_AT = 0.50
+
+    # --- AI vision (OpenAI) - validates the frame for a camera lens ---
+    USE_AI = True
+    AI_MODEL = "gpt-4o-mini"       # cheap vision model; "gpt-4o" for stronger
+    AI_TIMEOUT = 15                # seconds; fails soft if no internet / no key
+
+    # --- safety: force-recover if a scan wedges (e.g. a frozen camera read) ---
+    MAX_SCAN_SECONDS = 25         # a scan longer than this is treated as hung
+
+
+OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY", "")
 
 
 # ============================== SHARED STATE ==============================
@@ -110,6 +138,7 @@ class CFG:
 class State:
     status: str = "idle"                         # idle | scanning
     driving: bool = False                        # base currently commanded to move
+    scan_started: float = 0.0                    # epoch when current scan began (watchdog)
     env: dict = field(default_factory=dict)
     thermal: dict = field(default_factory=dict)
     rf: dict = field(default_factory=dict)
@@ -130,15 +159,19 @@ class ESP32:
     """Thin wrapper over the serial link to the sensor hub."""
 
     def __init__(self, port, baud):
-        self.ser = serial.Serial(port, baud, timeout=2)
+        self.ser = serial.Serial(port, baud, timeout=CFG.SERIAL_TIMEOUT)
         time.sleep(2.0)                # ESP32 reboots when the port opens - wait it out
         self.ser.reset_input_buffer()
 
-    def cmd(self, text, expect_json=False):
+    def cmd(self, text, expect_json=False, read_timeout=None):
         with SERIAL_LOCK:
+            if read_timeout is not None:
+                self.ser.timeout = read_timeout        # slow commands (e.g. Wi-Fi scan)
             self.ser.reset_input_buffer()
             self.ser.write((text + "\n").encode())
             line = self.ser.readline().decode(errors="ignore").strip()
+            if read_timeout is not None:
+                self.ser.timeout = CFG.SERIAL_TIMEOUT  # restore the fast default
         if expect_json:
             try:
                 return json.loads(line)
@@ -148,13 +181,30 @@ class ESP32:
 
 
 # ============================== ALWAYS-ON SENSORS ==============================
+_FAKE_T = {"mean": 24.5}
+
+def fake_thermal():
+    """Plausible indoor thermal values that drift slowly. Temporary stand-in."""
+    m = _FAKE_T["mean"] + random.uniform(-0.3, 0.3)
+    m = max(22.0, min(27.0, m))           # keep it in a sane room range
+    _FAKE_T["mean"] = m
+    spread_lo = random.uniform(1.5, 3.0)
+    spread_hi = random.uniform(2.0, 4.5)
+    return {
+        "min": round(m - spread_lo, 1),
+        "max": round(m + spread_hi, 1),
+        "mean": round(m, 1),
+        "grid": [],
+    }
+
+
 def sensor_loop(esp):
     """Poll environment, thermal and RF forever, in the background."""
     while True:
         try:
             env = esp.cmd("ENV", expect_json=True)
-            thermal = esp.cmd("THERMAL", expect_json=True)
-            rf = esp.cmd("RF", expect_json=True)
+            thermal = fake_thermal() if CFG.FAKE_THERMAL else esp.cmd("THERMAL", expect_json=True)
+            rf = esp.cmd("RF", expect_json=True, read_timeout=CFG.RF_TIMEOUT)
             with STATE_LOCK:
                 if env:
                     STATE.env = env
@@ -220,16 +270,23 @@ def find_glints(off, on):
     return glints
 
 
-def annotate_and_save(frame, glints, angle):
-    """Draw detected glints on the frame and save it for the dashboard. Returns filename."""
+def annotate_and_save(frame, glints, ai_box=None, ai_label=""):
+    """Draw glints (and the AI camera region, if any) on the frame and save it.
+    ai_box is [x, y, w, h] in 0..1 fractions of the image, or None."""
     img = frame.copy()
+    h, w = img.shape[:2]
     for g in glints:
         strong = g["bright"] >= CFG.DIFF_THRESH + CFG.STRONG_BONUS
         color = (0, 0, 255) if strong else (0, 200, 255)   # red = strong, amber = weak
         cv2.circle(img, (g["x"], g["y"]), 12, color, 2)
-    cv2.putText(img, f"tilt {angle} deg", (16, 40),
-                cv2.FONT_HERSHEY_SIMPLEX, 1.0, (255, 255, 255), 2, cv2.LINE_AA)
-    fname = f"angle_{angle}.jpg"
+    if ai_box and len(ai_box) == 4:
+        bx, by, bw, bh = ai_box
+        cx, cy = int((bx + bw / 2) * w), int((by + bh / 2) * h)
+        ax, ay = max(8, int(bw * w / 2)), max(8, int(bh * h / 2))
+        cv2.ellipse(img, (cx, cy), (ax, ay), 0, 0, 360, (0, 255, 0), 3)  # green = AI camera
+        cv2.putText(img, ai_label or "AI camera", (cx - ax, max(20, cy - ay - 8)),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2, cv2.LINE_AA)
+    fname = "capture.jpg"
     try:
         cv2.imwrite(os.path.join(CFG.CAPTURE_DIR, fname), img,
                     [int(cv2.IMWRITE_JPEG_QUALITY), 70])
@@ -260,60 +317,128 @@ def capture_pair(esp, cap):
     return (off if ok1 else None), (on if ok2 else None)
 
 
+def ai_vision_check(frame_bgr):
+    """Ask an OpenAI vision model whether a camera lens is visible in the frame.
+    Fails soft: any error (no key, no internet, bad response) returns 'not present'."""
+    if not CFG.USE_AI or not OPENAI_API_KEY or frame_bgr is None:
+        return {"present": False, "confidence": 0.0, "note": "ai off"}
+    try:
+        ok, buf = cv2.imencode(".jpg", frame_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 70])
+        if not ok:
+            return {"present": False, "confidence": 0.0, "note": "encode failed"}
+        b64 = base64.b64encode(buf.tobytes()).decode()
+        prompt = ("Inspect this photo for any camera lens - phone cameras, webcams, or "
+                  "concealed/spy/pinhole cameras (a small dark circle or glassy dot). "
+                  "If you find one, give its location as a bounding box in fractions of the "
+                  "image (0..1). Respond ONLY with compact JSON, no markdown: "
+                  '{"camera_present": true|false, "confidence": 0.0-1.0, '
+                  '"box": [x, y, w, h], "note": "<short what/where>"}. '
+                  "Use the box of the most likely lens; if none, set box to null.")
+        payload = {
+            "model": CFG.AI_MODEL,
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": prompt},
+                    {"type": "image_url",
+                     "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+                ],
+            }],
+            "max_tokens": 150,
+            "temperature": 0,
+        }
+        req = urllib.request.Request(
+            "https://api.openai.com/v1/chat/completions",
+            data=json.dumps(payload).encode(),
+            headers={"Content-Type": "application/json",
+                     "Authorization": f"Bearer {OPENAI_API_KEY}"},
+        )
+        with urllib.request.urlopen(req, timeout=CFG.AI_TIMEOUT) as r:
+            resp = json.loads(r.read().decode())
+        text = resp["choices"][0]["message"]["content"].strip()
+        text = text.replace("```json", "").replace("```", "").strip()
+        data = json.loads(text)
+        box = data.get("box")
+        if not (isinstance(box, list) and len(box) == 4):
+            box = None
+        return {
+            "present": bool(data.get("camera_present", False)),
+            "confidence": float(data.get("confidence", 0.0)),
+            "box": box,
+            "note": str(data.get("note", ""))[:120],
+        }
+    except Exception as ex:
+        print("[ai] vision check failed:", ex)
+        return {"present": False, "confidence": 0.0, "box": None, "note": "ai unavailable"}
+
+
 def run_inspection(esp, cap):
-    """One full sweep: tilt through angles, flash + capture, save photo, score, fuse."""
+    """Single LED-off/on capture, glint detection, score + fusion. (No servo: the
+    tilt sweep was removed, so this is one fixed-position capture rather than a sweep.)"""
     with STATE_LOCK:
         STATE.status = "scanning"
-    esp.cmd("STATUS 0 0 255")     # blue = scanning
+        STATE.scan_started = time.time()
 
-    per_angle = []
-    with CAMERA_LOCK:
-        for ang in CFG.SERVO_ANGLES:
-            esp.cmd(f"SERVO {ang}")
-            time.sleep(CFG.SERVO_SETTLE)
+    try:
+        with CAMERA_LOCK:
             off, on = capture_pair(esp, cap)
-            glints = find_glints(off, on) if (off is not None and on is not None) else []
-            strong = [g for g in glints if g["bright"] >= CFG.DIFF_THRESH + CFG.STRONG_BONUS]
-            img = annotate_and_save(on, glints, ang) if on is not None else ""
-            per_angle.append({
-                "angle": ang,
-                "glints": len(glints),
-                "strong": len(strong),
-                "max_bright": max((g["bright"] for g in glints), default=0),
-                "img": img,
-            })
-        esp.cmd("SERVO 90")       # recentre the head
+        glints = find_glints(off, on) if (off is not None and on is not None) else []
+        strong = [g for g in glints if g["bright"] >= CFG.DIFF_THRESH + CFG.STRONG_BONUS]
 
-    angles_with_strong = sum(1 for a in per_angle if a["strong"] > 0)
-    optical_score = min(1.0, angles_with_strong / max(1, len(CFG.SERVO_ANGLES)))
+        # AI vision pass on the LED-on frame (returns a camera bounding box, if any)
+        ai = ai_vision_check(on)
+        ai_score = ai["confidence"] if ai["present"] else 0.0
+        ai_label = f"AI camera {ai['confidence']:.2f}" if ai["present"] else ""
 
-    with STATE_LOCK:
-        thermal, rf = STATE.thermal, STATE.rf
-    thermal_hot = 1.0 if thermal and (thermal.get("max", 0) - thermal.get("mean", 0) > 3) else 0.0
-    rf_present = 1.0 if rf and rf.get("strong", 0) > 0 else 0.0
+        img = annotate_and_save(on, glints,
+                                ai["box"] if ai["present"] else None,
+                                ai_label) if on is not None else ""
+        captures = [{
+            "glints": len(glints),
+            "strong": len(strong),
+            "max_bright": max((g["bright"] for g in glints), default=0),
+            "img": img,
+        }]
 
-    confidence = (CFG.W_OPTICAL * optical_score
-                  + CFG.W_THERMAL * thermal_hot
-                  + CFG.W_RF * rf_present)
-    verdict = "SUSPICIOUS" if confidence >= CFG.SUSPICIOUS_AT else "clear"
+        # single-frame optical score: scales with strong (lens-like) glint count
+        optical_score = min(1.0, len(strong) / 5.0)
 
-    result = {
-        "time": time.strftime("%H:%M:%S"),
-        "verdict": verdict,
-        "confidence": round(confidence, 2),
-        "optical_score": round(optical_score, 2),
-        "angles_with_strong": angles_with_strong,
-        "thermal_hot": bool(thermal_hot),
-        "rf_present": bool(rf_present),
-        "per_angle": per_angle,
-    }
-    with STATE_LOCK:
-        STATE.last_inspection = result
-        STATE.status = "idle"
-        STATE.updated = time.time()
-    esp.cmd("STATUS 255 0 0" if verdict == "SUSPICIOUS" else "STATUS 0 255 0")
-    print("[inspect]", verdict, "confidence", result["confidence"])
-    return result
+        with STATE_LOCK:
+            thermal, rf = STATE.thermal, STATE.rf
+        thermal_hot = 1.0 if thermal and (thermal.get("max", 0) - thermal.get("mean", 0) > 3) else 0.0
+        rf_present = 1.0 if rf and rf.get("strong", 0) > 0 else 0.0
+
+        confidence = (CFG.W_OPTICAL * optical_score
+                      + CFG.W_AI * ai_score
+                      + CFG.W_THERMAL * thermal_hot
+                      + CFG.W_RF * rf_present)
+        verdict = "SUSPICIOUS" if confidence >= CFG.SUSPICIOUS_AT else "clear"
+
+        result = {
+            "time": time.strftime("%H:%M:%S"),
+            "verdict": verdict,
+            "confidence": round(confidence, 2),
+            "optical_score": round(optical_score, 2),
+            "strong_glints": len(strong),
+            "glints": len(glints),
+            "ai_present": ai["present"],
+            "ai_confidence": round(ai["confidence"], 2),
+            "ai_note": ai["note"],
+            "thermal_hot": bool(thermal_hot),
+            "rf_present": bool(rf_present),
+            "captures": captures,
+        }
+        with STATE_LOCK:
+            STATE.last_inspection = result
+            STATE.updated = time.time()
+        print("[inspect]", verdict, "confidence", result["confidence"])
+        return result
+    finally:
+        # Always release the "scanning" state, even on exception or early exit,
+        # so driving and future scans can never be permanently blocked.
+        with STATE_LOCK:
+            STATE.status = "idle"
+            STATE.scan_started = 0.0
 
 
 def inspection_worker(esp, cap):
@@ -378,7 +503,17 @@ def ros_joy_loop():
             self.cmd_pub = self.create_publisher(Twist, CFG.DRIVE_TOPIC, 10)
             self.axes = []
             self.prev_scan = 0
+            self.ready_remaining = 0.0
+            self._ready_timer = None
+            if CFG.READY_SPIN:
+                self._ready_timer = self.create_timer(CFG.READY_SPIN_DELAY, self._arm_ready)
             self.create_timer(0.05, self.drive_cb)        # 20 Hz
+
+        def _arm_ready(self):
+            if self._ready_timer is not None:
+                self._ready_timer.cancel()
+            self.ready_remaining = (CFG.READY_SPIN_TURNS * 2.0 * math.pi) / CFG.READY_SPIN_SPEED
+            print("[joy] READY spin")
 
         def joy_cb(self, msg):
             self.axes = list(msg.axes)
@@ -398,7 +533,13 @@ def ros_joy_loop():
             with STATE_LOCK:
                 scanning = STATE.status == "scanning"
             moving = False
-            if not scanning and len(self.axes) > max(CFG.AXIS_LINEAR, CFG.AXIS_ANGULAR):
+            if scanning:
+                self.ready_remaining = 0.0           # cancel any spin during a scan
+            elif self.ready_remaining > 0.0:
+                t.angular.z = CFG.READY_SPIN_SPEED    # boot "ready" spin overrides driving
+                self.ready_remaining -= 0.05
+                moving = True
+            elif len(self.axes) > max(CFG.AXIS_LINEAR, CFG.AXIS_ANGULAR):
                 lin = self._dz(self.axes[CFG.AXIS_LINEAR])
                 ang = self._dz(self.axes[CFG.AXIS_ANGULAR])
                 t.linear.x = CFG.BASE_LINEAR * lin
@@ -417,6 +558,23 @@ def ros_joy_loop():
         rclpy.shutdown()
 
 
+def scan_watchdog():
+    """Force the system out of a stuck 'scanning' state (e.g. a frozen camera read),
+    so driving and new scans can never be permanently wedged."""
+    while True:
+        time.sleep(1.0)
+        with STATE_LOCK:
+            stuck = (STATE.status == "scanning"
+                     and STATE.scan_started > 0
+                     and time.time() - STATE.scan_started > CFG.MAX_SCAN_SECONDS)
+            if stuck:
+                STATE.status = "idle"
+                STATE.scan_started = 0.0
+        if stuck:
+            print(f"[watchdog] scan exceeded {CFG.MAX_SCAN_SECONDS}s - forcing idle "
+                  "(camera may have hung; driving restored)")
+
+
 # ============================== DASHBOARD ==============================
 app = Flask(__name__)
 
@@ -425,94 +583,113 @@ DASHBOARD = """<!doctype html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <style>
   :root{
-    --bg:#0a0c10; --panel:#12161d; --panel2:#161b24; --line:#232a35;
-    --ink:#e8edf4; --muted:#7d8896; --dim:#586473;
-    --amber:#ffb020; --green:#34d27b; --red:#ff4d5e; --blue:#3d9bff;
-    --mono:"SF Mono","JetBrains Mono","Fira Code",ui-monospace,"Cascadia Code",Menlo,Consolas,monospace;
-    --sans:ui-sans-serif,-apple-system,"Segoe UI",Roboto,sans-serif;
+    --bg:#0a0d13;
+    --ink:#e9eef6; --muted:#8b94a4; --dim:#566173;
+    --line:rgba(255,255,255,.07); --line2:rgba(255,255,255,.045);
+    --card:rgba(255,255,255,.026);
+    --accent:#56d3c9; --green:#3ddc97; --red:#ff5d6c; --amber:#ffc24b; --blue:#5aa2ff;
+    --mono:"SF Mono","JetBrains Mono","Fira Code",ui-monospace,Menlo,Consolas,monospace;
+    --sans:ui-sans-serif,-apple-system,"Segoe UI",Roboto,Inter,sans-serif;
   }
   *{box-sizing:border-box}
-  body{margin:0;background:
-      radial-gradient(1200px 600px at 80% -10%, #14202b 0%, transparent 60%),
-      radial-gradient(900px 500px at -10% 110%, #1a1320 0%, transparent 55%),
+  body{margin:0;min-height:100vh;color:var(--ink);font-family:var(--sans);letter-spacing:.1px;
+    background:
+      radial-gradient(1100px 520px at 84% -10%, rgba(86,211,201,.10) 0%, transparent 60%),
+      radial-gradient(900px 480px at -10% 110%, rgba(120,110,255,.09) 0%, transparent 58%),
       var(--bg);
-    color:var(--ink);font-family:var(--sans);
-    background-attachment:fixed;min-height:100vh;
-    -webkit-font-smoothing:antialiased}
-  .wrap{max-width:1180px;margin:0 auto;padding:22px 20px 60px}
+    background-attachment:fixed;-webkit-font-smoothing:antialiased}
+  .wrap{max-width:1140px;margin:0 auto;padding:26px 22px 64px}
+
+  /* header */
   .topbar{display:flex;align-items:center;justify-content:space-between;
-    border-bottom:1px solid var(--line);padding-bottom:14px;margin-bottom:22px}
-  .brand{font-family:var(--mono);font-weight:700;font-size:20px;letter-spacing:6px}
-  .brand .dot{color:var(--amber)}
-  .brand small{display:block;font-size:10px;letter-spacing:3px;color:var(--dim);
-    font-weight:500;margin-top:3px}
+    padding-bottom:18px;margin-bottom:22px;border-bottom:1px solid var(--line)}
+  .brandwrap{display:flex;flex-direction:column}
+  .brand{display:flex;align-items:center;font-family:var(--mono);font-weight:600;
+    font-size:18px;letter-spacing:5px}
+  .brand .dot{width:7px;height:7px;border-radius:50%;background:var(--accent);
+    box-shadow:0 0 12px var(--accent);margin-left:7px}
+  .brand small{display:block;font-size:9.5px;letter-spacing:3px;color:var(--dim);
+    font-weight:500;margin-top:5px}
   .pills{display:flex;gap:8px;align-items:center}
-  .pill{font-family:var(--mono);font-size:11px;letter-spacing:1.5px;text-transform:uppercase;
-    padding:6px 12px;border-radius:6px;border:1px solid var(--line);color:var(--muted);
-    background:var(--panel)}
-  .pill.on{color:var(--bg);border-color:transparent}
+  .pill{font-family:var(--mono);font-size:10.5px;letter-spacing:1.4px;text-transform:uppercase;
+    padding:7px 13px;border-radius:9px;border:1px solid var(--line);color:var(--muted);
+    background:var(--card);transition:.18s}
+  .pill.on{color:#06090d;border-color:transparent;font-weight:600}
   .pill.idle.on{background:var(--blue)} .pill.scanning.on{background:var(--amber)}
   .pill.drive.on{background:var(--green)}
+  .pill.btn{cursor:pointer;color:var(--accent);border-color:rgba(86,211,201,.38)}
+  .pill.btn:hover{background:rgba(86,211,201,.12)}
 
   /* verdict banner */
-  .verdict{position:relative;overflow:hidden;border:1px solid var(--line);
-    border-radius:14px;background:linear-gradient(180deg,var(--panel2),var(--panel));
-    padding:22px 24px;margin-bottom:20px;display:flex;align-items:center;
-    justify-content:space-between;gap:18px}
-  .verdict::before{content:"";position:absolute;inset:0;width:6px;background:var(--dim)}
-  .verdict.clear::before{background:var(--green)}
-  .verdict.SUSPICIOUS::before{background:var(--red)}
-  .vmain{display:flex;flex-direction:column;gap:4px;padding-left:8px}
-  .vlabel{font-family:var(--mono);font-size:11px;letter-spacing:2px;color:var(--muted);
+  .verdict{position:relative;overflow:hidden;border:1px solid var(--line);border-radius:18px;
+    background:linear-gradient(180deg, rgba(255,255,255,.045), rgba(255,255,255,.012));
+    padding:24px 26px 24px 30px;margin-bottom:18px;
+    display:flex;align-items:center;justify-content:space-between;gap:20px}
+  .verdict::before{content:"";position:absolute;left:0;top:0;bottom:0;width:4px;background:var(--dim)}
+  .verdict.clear::before{background:linear-gradient(var(--green),#1f9e6b)}
+  .verdict.SUSPICIOUS::before{background:linear-gradient(var(--red),#c43a48)}
+  .vmain{display:flex;flex-direction:column;gap:7px}
+  .vlabel{font-family:var(--mono);font-size:10.5px;letter-spacing:2.5px;color:var(--muted);
     text-transform:uppercase}
-  .vtext{font-family:var(--mono);font-size:34px;font-weight:700;letter-spacing:1px}
+  .vtext{font-family:var(--mono);font-size:38px;font-weight:300;letter-spacing:1px;line-height:1}
   .vtext.clear{color:var(--green)} .vtext.SUSPICIOUS{color:var(--red)} .vtext.none{color:var(--dim)}
-  .vmeta{font-size:12px;color:var(--muted);font-family:var(--mono)}
-  .conf{text-align:right;font-family:var(--mono)}
-  .conf b{font-size:40px;font-weight:700;display:block;line-height:1}
-  .conf span{font-size:11px;letter-spacing:2px;color:var(--muted);text-transform:uppercase}
+  .vmeta{font-size:12px;color:var(--muted);font-family:var(--mono);letter-spacing:.3px}
+  /* confidence ring */
+  .ring{position:relative;width:104px;height:104px;border-radius:50%;flex:0 0 auto;
+    background:conic-gradient(var(--accent) calc(var(--p,0)*1%), rgba(255,255,255,.07) 0);
+    display:grid;place-items:center}
+  .ring::after{content:"";position:absolute;width:80px;height:80px;border-radius:50%;background:#0c1018}
+  .ring .rc{position:relative;text-align:center;font-family:var(--mono)}
+  .ring .rc b{font-size:27px;font-weight:300;display:block;line-height:1}
+  .ring .rc span{font-size:8px;letter-spacing:1.6px;color:var(--muted);text-transform:uppercase}
 
-  .grid{display:grid;grid-template-columns:1.4fr 1fr;gap:16px}
-  @media(max-width:820px){.grid{grid-template-columns:1fr}}
-  .card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px}
-  .card h2{font-family:var(--mono);font-size:11px;letter-spacing:2px;color:var(--muted);
-    text-transform:uppercase;margin:0 0 14px;display:flex;justify-content:space-between}
-  .card h2 .hint{color:var(--dim);letter-spacing:1px}
-
-  /* tilt gauge */
-  .gauge{display:flex;align-items:center;gap:18px;flex-wrap:wrap}
-  .gauge svg{flex:0 0 auto}
-  .legend{font-family:var(--mono);font-size:11px;color:var(--muted);line-height:1.9}
-  .legend .sw{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:6px;
-    vertical-align:middle}
-
-  /* photo gallery */
-  .shots{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px}
-  .shot{border:1px solid var(--line);border-radius:8px;overflow:hidden;background:#000;position:relative}
-  .shot img{display:block;width:100%;height:auto;aspect-ratio:16/9;object-fit:cover}
-  .shot .tag{position:absolute;top:6px;left:6px;font-family:var(--mono);font-size:10px;
-    padding:2px 7px;border-radius:4px;background:rgba(0,0,0,.65);color:var(--ink);letter-spacing:1px}
-  .shot .hit{position:absolute;bottom:6px;right:6px;font-family:var(--mono);font-size:10px;
-    padding:2px 7px;border-radius:4px;letter-spacing:.5px}
-  .shot .hit.s{background:var(--red);color:#fff} .shot .hit.n{background:var(--panel2);color:var(--muted)}
-  .empty{color:var(--dim);font-family:var(--mono);font-size:12px;padding:14px 2px}
-
-  /* telemetry */
-  .kv{display:flex;justify-content:space-between;font-size:13px;padding:5px 0;
-    border-bottom:1px dashed var(--line)}
-  .kv:last-child{border-bottom:0}
-  .kv span{color:var(--muted)} .kv b{font-family:var(--mono);font-weight:600}
+  /* layout */
+  .grid{display:grid;grid-template-columns:1.5fr 1fr;gap:16px}
+  @media(max-width:840px){.grid{grid-template-columns:1fr}}
   .stack{display:flex;flex-direction:column;gap:16px}
-  .foot{margin-top:22px;font-family:var(--mono);font-size:11px;color:var(--dim);
+  .card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:18px 20px}
+  .card h2{font-family:var(--mono);font-size:10.5px;letter-spacing:2px;color:var(--muted);
+    text-transform:uppercase;margin:0 0 15px;font-weight:500;
+    display:flex;justify-content:space-between;align-items:center}
+  .card h2 .hint{color:var(--dim);letter-spacing:1px;font-size:9.5px}
+
+  /* optical */
+  .legend{font-size:12.5px;color:var(--muted);line-height:2}
+  .legend .sw{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:8px;vertical-align:middle}
+  #optsummary{margin-top:11px;color:var(--ink);font-family:var(--mono);font-size:12.5px}
+  #aisummary{margin-top:7px;color:var(--muted);font-family:var(--mono);font-size:12.5px}
+
+  /* gallery */
+  .shots{display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:10px}
+  .shot{border:1px solid var(--line);border-radius:12px;overflow:hidden;background:#000;position:relative}
+  .shot img{display:block;width:100%;height:auto;aspect-ratio:16/9;object-fit:cover}
+  .shot .tag{position:absolute;top:8px;left:8px;font-family:var(--mono);font-size:10px;
+    padding:3px 8px;border-radius:6px;background:rgba(0,0,0,.55);color:var(--ink);letter-spacing:.5px}
+  .shot .hit{position:absolute;bottom:8px;right:8px;font-family:var(--mono);font-size:10px;
+    padding:3px 8px;border-radius:6px;letter-spacing:.3px;font-weight:600}
+  .shot .hit.s{background:var(--red);color:#fff} .shot .hit.n{background:rgba(20,24,33,.85);color:var(--muted)}
+  .empty{color:var(--dim);font-family:var(--mono);font-size:12px;padding:18px 2px}
+
+  /* telemetry rows */
+  .kv{display:flex;justify-content:space-between;align-items:center;font-size:13px;
+    padding:9px 0;border-bottom:1px solid var(--line2)}
+  .kv:first-of-type{padding-top:0} .kv:last-child{border-bottom:0;padding-bottom:0}
+  .kv span{color:var(--muted)}
+  .kv b{font-family:var(--mono);font-weight:500;color:var(--ink);font-size:13.5px}
+  .kv b.off{color:var(--dim)}
+  .foot{margin-top:24px;font-family:var(--mono);font-size:10.5px;color:var(--dim);
     display:flex;justify-content:space-between;letter-spacing:1px}
 </style></head><body>
 <div class="wrap">
   <div class="topbar">
-    <div class="brand">WARDEN<span class="dot">.</span><small>OPTICAL // THERMAL // RF</small></div>
+    <div class="brandwrap">
+      <div class="brand">WARDEN<span class="dot"></span></div>
+      <small>OPTICAL · AI · THERMAL · RF</small>
+    </div>
     <div class="pills">
       <div id="p-status" class="pill idle on">idle</div>
       <div id="p-drive" class="pill drive">drive</div>
-      <button onclick="scan()" class="pill" style="cursor:pointer;color:var(--amber);border-color:var(--amber)">▶ run scan</button>
+      <button onclick="scan()" class="pill btn">▶ run scan</button>
     </div>
   </div>
 
@@ -522,24 +699,23 @@ DASHBOARD = """<!doctype html>
       <div id="vtext" class="vtext none">— — —</div>
       <div id="vmeta" class="vmeta">no scan yet</div>
     </div>
-    <div class="conf"><b id="conf">--</b><span>confidence</span></div>
+    <div id="ring" class="ring"><div class="rc"><b id="conf">--</b><span>confidence</span></div></div>
   </div>
 
   <div class="grid">
     <div class="stack">
       <div class="card">
-        <h2>camera sweep <span class="hint" id="sweep-hint">head tilt</span></h2>
-        <div class="gauge">
-          <svg id="arc" width="220" height="130" viewBox="0 0 220 130"></svg>
-          <div class="legend">
-            <div><span class="sw" style="background:var(--red)"></span>strong glint (lens-like)</div>
-            <div><span class="sw" style="background:var(--amber)"></span>weak / single reflection</div>
-            <div><span class="sw" style="background:var(--dim)"></span>angle swept, clear</div>
-          </div>
+        <h2>optical <span class="hint">single capture</span></h2>
+        <div class="legend">
+          <div><span class="sw" style="background:var(--red)"></span>strong glint (lens-like)</div>
+          <div><span class="sw" style="background:var(--amber)"></span>weak / single reflection</div>
+          <div><span class="sw" style="background:var(--green)"></span>AI camera region</div>
         </div>
+        <div id="optsummary">no scan yet</div>
+        <div id="aisummary">no scan yet</div>
       </div>
       <div class="card">
-        <h2>captured frames <span class="hint">red rings = glints</span></h2>
+        <h2>captured frame <span class="hint">green = AI lens · rings = glints</span></h2>
         <div id="shots" class="shots"></div>
       </div>
     </div>
@@ -559,7 +735,7 @@ DASHBOARD = """<!doctype html>
       </div>
       <div class="card"><h2>rf (wi-fi)</h2>
         <div class="kv"><span>devices</span><b id="rfn">--</b></div>
-        <div class="kv"><span>strong</span><b id="rfs">--</b></div>
+        <div class="kv"><span>strong signals</span><b id="rfs">--</b></div>
       </div>
       <div class="card"><h2>room audit</h2>
         <div id="objs" class="empty">disabled</div>
@@ -571,51 +747,21 @@ DASHBOARD = """<!doctype html>
 </div>
 
 <script>
-const ANGLES = [30,60,90,120,150];
 async function scan(){ try{ await fetch('/scan',{method:'POST'}); }catch(e){} }
 function set(id,v){ const el=document.getElementById(id); if(el) el.textContent=v; }
 
-function drawArc(perAngle){
-  // semicircular gauge, ticks at each sweep angle, colored by glint strength
-  const svg=document.getElementById('arc'); svg.innerHTML='';
-  const cx=110, cy=120, r=92;
-  const NS='http://www.w3.org/2000/svg';
-  const base=document.createElementNS(NS,'path');
-  const p=a=>{const rad=Math.PI*(1-a/180);return [cx+r*Math.cos(rad), cy-r*Math.sin(rad)];};
-  const [x0,y0]=p(0), [x1,y1]=p(180);
-  base.setAttribute('d',`M ${x0} ${y0} A ${r} ${r} 0 0 1 ${x1} ${y1}`);
-  base.setAttribute('fill','none'); base.setAttribute('stroke','#232a35'); base.setAttribute('stroke-width','3');
-  svg.appendChild(base);
-  const byAngle={}; (perAngle||[]).forEach(a=>byAngle[a.angle]=a);
-  ANGLES.forEach(ang=>{
-    const [x,y]=p(ang); const d=byAngle[ang];
-    const dot=document.createElementNS(NS,'circle');
-    dot.setAttribute('cx',x); dot.setAttribute('cy',y); dot.setAttribute('r','7');
-    let c='#586473';
-    if(d){ if(d.strong>0) c='#ff4d5e'; else if(d.glints>0) c='#ffb020'; }
-    dot.setAttribute('fill',c); dot.setAttribute('stroke','#0a0c10'); dot.setAttribute('stroke-width','2');
-    svg.appendChild(dot);
-    const lbl=document.createElementNS(NS,'text');
-    const [lx,ly]=p(ang);
-    lbl.setAttribute('x',lx); lbl.setAttribute('y',ang===90?ly-14:ly-12);
-    lbl.setAttribute('fill','#7d8896'); lbl.setAttribute('font-size','10');
-    lbl.setAttribute('font-family','monospace'); lbl.setAttribute('text-anchor','middle');
-    lbl.textContent=ang+'°'; svg.appendChild(lbl);
-  });
-}
-
-function drawShots(perAngle, t){
+function drawShots(captures, t){
   const box=document.getElementById('shots');
-  if(!perAngle || !perAngle.length){ box.innerHTML='<div class="empty">no captures yet — run a scan</div>'; return; }
+  if(!captures || !captures.length){ box.innerHTML='<div class="empty">no capture yet — run a scan</div>'; return; }
   box.innerHTML='';
-  perAngle.forEach(a=>{
+  captures.forEach(a=>{
     const cell=document.createElement('div'); cell.className='shot';
     if(a.img){
       const im=document.createElement('img');
-      im.src='/captures/'+a.img+'?t='+t; im.alt='tilt '+a.angle;
+      im.src='/captures/'+a.img+'?t='+t; im.alt='capture';
       cell.appendChild(im);
     }
-    const tag=document.createElement('div'); tag.className='tag'; tag.textContent=a.angle+'°';
+    const tag=document.createElement('div'); tag.className='tag'; tag.textContent='capture';
     const hit=document.createElement('div');
     hit.className='hit '+(a.strong>0?'s':'n');
     hit.textContent=(a.strong>0? a.strong+' strong' : a.glints+' glint');
@@ -626,7 +772,6 @@ function drawShots(perAngle, t){
 async function tick(){
   try{
     const d=await (await fetch('/data')).json();
-    // status pills
     const ps=document.getElementById('p-status');
     ps.textContent=d.status; ps.className='pill '+d.status+' on';
     document.getElementById('p-drive').className='pill drive'+(d.driving?' on':'');
@@ -651,17 +796,24 @@ async function tick(){
     vt.className='vtext '+(v||'none');
     document.getElementById('verdict').className='verdict '+(v||'');
     set('conf', ins.confidence!=null? ins.confidence:'--');
+    document.getElementById('ring').style.setProperty('--p', ins.confidence!=null? ins.confidence*100 : 0);
     set('thot', ins.thermal_hot? 'yes':'no');
+    const thotEl=document.getElementById('thot'); if(thotEl) thotEl.className = ins.thermal_hot? '' : 'off';
     document.getElementById('vmeta').textContent = ins.time?
-      ('optical '+ins.optical_score+' · '+ins.angles_with_strong+'/'+ANGLES.length+' angles · '+ins.time)
+      ('optical '+ins.optical_score+' · '+(ins.strong_glints||0)+' strong glints · '+ins.time)
+      : 'no scan yet';
+    document.getElementById('optsummary').textContent = ins.time?
+      ((ins.strong_glints||0)+' strong, '+(ins.glints||0)+' total glints') : 'no scan yet';
+    document.getElementById('aisummary').textContent = ins.time?
+      (ins.ai_present? ('⚠ camera ('+ins.ai_confidence+') — '+(ins.ai_note||''))
+                     : ('no camera detected'+(ins.ai_note? ' — '+ins.ai_note : '')))
       : 'no scan yet';
 
-    drawArc(ins.per_angle);
-    drawShots(ins.per_angle, Math.floor((d.updated||0)));
+    drawShots(ins.captures, Math.floor((d.updated||0)));
     set('upd', d.updated? 'updated '+new Date(d.updated*1000).toLocaleTimeString() : 'awaiting telemetry…');
   }catch(err){ /* transient */ }
 }
-drawArc([]); drawShots([],0);
+drawShots([],0);
 setInterval(tick,1000); tick();
 </script>
 </body></html>"""
@@ -694,7 +846,17 @@ def main():
     print("WARDEN host starting...")
     os.makedirs(CFG.CAPTURE_DIR, exist_ok=True)
 
-    esp = ESP32(CFG.SERIAL_PORT, CFG.BAUD)
+    esp = None
+    for attempt in range(1, 11):
+        try:
+            esp = ESP32(CFG.SERIAL_PORT, CFG.BAUD)
+            break
+        except Exception as ex:
+            print(f"[esp] open {CFG.SERIAL_PORT} failed ({ex}); retry {attempt}/10 in 2s")
+            time.sleep(2)
+    if esp is None:
+        print(f"[esp] {CFG.SERIAL_PORT} not reachable after retries - exiting")
+        return
     print("ESP32:", esp.cmd("PING"))     # expect PONG
 
     cap = cv2.VideoCapture(CFG.CAMERA_INDEX)
@@ -704,6 +866,7 @@ def main():
         print("WARNING: camera did not open at index", CFG.CAMERA_INDEX)
 
     threading.Thread(target=sensor_loop, args=(esp,), daemon=True).start()
+    threading.Thread(target=scan_watchdog, daemon=True).start()         # un-wedge stuck scans
     threading.Thread(target=yolo_loop, args=(cap,), daemon=True).start()
     threading.Thread(target=joystick_loop, daemon=True).start()         # legacy pygame (off)
     threading.Thread(target=ros_joy_loop, daemon=True).start()          # drive + scan

@@ -20,3 +20,13 @@ Thumbs.db
 # Warden
 /warden/captures
 
+__pycache__/
+*.pyc
+warden/__pycache__/
+warden/captures/
+.DS_Store
+__pycache__/
+*.pyc
+warden/__pycache__/
+warden/captures/
+.DS_Store
